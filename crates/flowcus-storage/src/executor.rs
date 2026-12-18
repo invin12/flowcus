@@ -2120,22 +2120,36 @@ impl QueryExecutor {
         // to find top-N rows, then decode remaining columns only for those.
         // ================================================================
         let topn_start = Instant::now();
-        if let Some(result) = self.try_topn_fast_path(
-            query,
-            &filtered_parts,
-            &ast_filters,
-            &resolved_filters,
-            &filter_col_names,
-            &referenced_cols,
-            needs_all_columns,
-            &mut plan,
-            parts_total,
-            parts_after_time,
-            time_start,
-            time_end,
-            total_rows_in_range,
-            topn_start,
-        ) {
+        let topn_paths = filtered_parts
+            .iter()
+            .map(|part| part.path.clone())
+            .collect::<Vec<_>>();
+        let topn_result = self.part_locks.with_read_many(&topn_paths, || {
+            // The part list may have become stale before all locks were
+            // acquired. In that case let the normal path report WouldBlock
+            // rather than returning a partial top-N result.
+            if filtered_parts.iter().all(|part| part.path.exists()) {
+                self.try_topn_fast_path(
+                    query,
+                    &filtered_parts,
+                    &ast_filters,
+                    &resolved_filters,
+                    &filter_col_names,
+                    &referenced_cols,
+                    needs_all_columns,
+                    &mut plan,
+                    parts_total,
+                    parts_after_time,
+                    time_start,
+                    time_end,
+                    total_rows_in_range,
+                    topn_start,
+                )
+            } else {
+                None
+            }
+        });
+        if let Some(Some(result)) = topn_result {
             return result;
         }
 
@@ -2487,6 +2501,20 @@ impl QueryExecutor {
             result_rows[start..end].to_vec()
         };
 
+        // A query that races a merge must not return a silently incomplete
+        // result. The caller can retry once the journaled merge has completed.
+        // In particular, a stale part list may have been collected just before
+        // the merge published its replacement part.
+        if parts_skipped_by_merge > 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                format!(
+                    "query overlapped a part merge ({} parts skipped); retry after merge completes",
+                    parts_skipped_by_merge
+                ),
+            ));
+        }
+
         let total_parts_skipped =
             (plan.parts_skipped_by_time + parts_skipped_by_index + parts_skipped_by_merge) as u64;
         let total_parts_scanned = parts_after_time
@@ -2536,84 +2564,103 @@ impl QueryExecutor {
             crate::table::Table::open(self.table_base.parent().unwrap_or(Path::new(".")), "flows")?;
         let parts = table.list_parts(Some(time_start), Some(time_end))?;
 
-        let _target_hex = format!("{:016x}{:016x}", row_id[0], row_id[1]);
-
         for pe in &parts {
-            let part_dir = &pe.path;
-            // NOTE: we intentionally do NOT skip parts with a `.merging`
-            // marker here. The marker is a crash-recovery journal created
-            // *after* the part data is fully written and fsync'd, so the
-            // data is safe to read. Skipping these parts causes a race
-            // where row-by-id returns 404: source parts are deleted while
-            // the new merged part is still hidden behind `.merging`.
+            // Hold the read lock for the complete bloom, row-id, and column
+            // read sequence. A concurrent merge must wait before retiring it.
+            let locked = self.part_locks.with_read(&pe.path, || {
+                self.find_single_row_in_part(&pe.path, row_id)
+            });
 
-            // Check if this part has flowcusRowId column.
-            let schema_path = part_dir.join("schema.bin");
-            let schema = match part::read_schema_bin(&schema_path) {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
-
-            let rowid_col = schema.columns.iter().find(|c| c.name == "flowcusRowId");
-            if rowid_col.is_none() {
-                continue;
-            }
-
-            // Try bloom filter to skip this part quickly.
-            let bloom_path = part_dir.join("columns").join("flowcusRowId.bloom");
-            if bloom_path.exists() {
-                if let Ok((_bits, blooms, _cached)) = self.cache.get_rowid_blooms(&bloom_path) {
-                    let mut hash_bytes = [0u8; 16];
-                    hash_bytes[..8].copy_from_slice(&row_id[0].to_le_bytes());
-                    hash_bytes[8..].copy_from_slice(&row_id[1].to_le_bytes());
-                    let may_contain = blooms.iter().any(|b| b.may_contain(&hash_bytes));
-                    if !may_contain {
-                        continue;
-                    }
+            match locked {
+                Some(Ok(Some(row))) => return Ok(Some(row)),
+                Some(Ok(None)) => {}
+                Some(Err(e)) => return Err(e),
+                None => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "row lookup overlapped a part merge; retry",
+                    ));
                 }
-            }
-
-            // Decode flowcusRowId column and find the row.
-            let col_path = part_dir.join("columns").join("flowcusRowId.col");
-            if !col_path.exists() {
-                continue;
-            }
-
-            let rowid_buf = crate::decode::decode_column(&col_path, StorageType::U128)?;
-            let _row_count = rowid_buf.row_count();
-
-            let matched_row = match &rowid_buf {
-                ColumnBuffer::U128(v) => v.iter().position(|r| *r == row_id),
-                _ => None,
-            };
-
-            if let Some(row_idx) = matched_row {
-                // Found! Decode all columns for this row.
-                let mut values = HashMap::new();
-                let mut col_names = Vec::new();
-
-                for col_def in &schema.columns {
-                    col_names.push(col_def.name.clone());
-                    let col_path = part_dir
-                        .join("columns")
-                        .join(format!("{}.col", col_def.name));
-                    if !col_path.exists() {
-                        values.insert(col_def.name.clone(), serde_json::Value::Null);
-                        continue;
-                    }
-                    let buf = crate::decode::decode_column(&col_path, col_def.storage_type)?;
-                    let val = column_to_json(&buf, row_idx, &col_def.name);
-                    values.insert(col_def.name.clone(), val);
-                }
-
-                return Ok(Some(SingleRowResult {
-                    columns: col_names,
-                    values,
-                }));
             }
         }
 
         Ok(None)
+    }
+
+    /// Search one immutable part. The caller must hold its PartLocks read lock.
+    fn find_single_row_in_part(
+        &self,
+        part_dir: &Path,
+        row_id: [u64; 2],
+    ) -> std::io::Result<Option<SingleRowResult>> {
+        let schema_path = part_dir.join("schema.bin");
+        let schema = match part::read_schema_bin(&schema_path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "part was retired after the row lookup snapshot; retry",
+                ));
+            }
+            Err(e) => return Err(e),
+        };
+
+        if !schema.columns.iter().any(|c| c.name == "flowcusRowId") {
+            return Ok(None);
+        }
+
+        // Try bloom filter to skip this part quickly.
+        let bloom_path = part_dir.join("columns").join("flowcusRowId.bloom");
+        if bloom_path.exists() {
+            if let Ok((_bits, blooms, _cached)) = self.cache.get_rowid_blooms(&bloom_path) {
+                let mut hash_bytes = [0u8; 16];
+                hash_bytes[..8].copy_from_slice(&row_id[0].to_le_bytes());
+                hash_bytes[8..].copy_from_slice(&row_id[1].to_le_bytes());
+                let may_contain = blooms.iter().any(|b| b.may_contain(&hash_bytes));
+                if !may_contain {
+                    return Ok(None);
+                }
+            }
+        }
+
+        // Decode flowcusRowId column and find the row.
+        let col_path = part_dir.join("columns").join("flowcusRowId.col");
+        if !col_path.exists() {
+            return Ok(None);
+        }
+
+        let rowid_buf = crate::decode::decode_column(&col_path, StorageType::U128)?;
+        let matched_row = match &rowid_buf {
+            ColumnBuffer::U128(v) => v.iter().position(|r| *r == row_id),
+            _ => None,
+        };
+
+        let Some(row_idx) = matched_row else {
+            return Ok(None);
+        };
+
+        // Found! Decode all columns for this row.
+        let mut values = HashMap::new();
+        let mut col_names = Vec::new();
+
+        for col_def in &schema.columns {
+            col_names.push(col_def.name.clone());
+            let col_path = part_dir
+                .join("columns")
+                .join(format!("{}.col", col_def.name));
+            if !col_path.exists() {
+                values.insert(col_def.name.clone(), serde_json::Value::Null);
+                continue;
+            }
+            let buf = crate::decode::decode_column(&col_path, col_def.storage_type)?;
+            let val = column_to_json(&buf, row_idx, &col_def.name);
+            values.insert(col_def.name.clone(), val);
+        }
+
+        Ok(Some(SingleRowResult {
+            columns: col_names,
+            values,
+        }))
     }
 
     /// Map rows from part-schema column ordering to output column ordering.
@@ -3525,24 +3572,43 @@ impl QueryExecutor {
             .map(|i| aligned_start + (i as u64) * bucket_ms)
             .collect();
 
-        // Process parts in parallel — each produces a local counts vector.
+        // Process parts in parallel while holding a read lock for every
+        // metadata/index read. If a merge wins the race after the snapshot,
+        // fail the histogram instead of silently omitting that part.
         let part_results: Vec<(Vec<u64>, u64)> = filtered_parts
             .par_iter()
-            .filter_map(|pe| {
+            .map(|pe| {
                 if pe.path.join(".merging").exists() {
-                    return None;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "histogram snapshot overlapped a part merge; retry",
+                    ));
                 }
-
-                // Part-level column index pruning: skip parts where bloom
-                // filters definitively exclude the part. Check if the part
-                // has bloom files and if ALL bloom lookups miss for ALL
-                // granules in the part, the part has zero matching rows.
-                // This is done inside histogram_process_part via the bloom mask.
-
-                let (counts, rows) =
-                    self.histogram_process_part(pe, &bucket_starts, bucket_ms, bloom_lookups);
-                if rows > 0 { Some((counts, rows)) } else { None }
+                self.part_locks
+                    .with_read(&pe.path, || {
+                        if !pe.path.exists() {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::WouldBlock,
+                                "histogram part snapshot became stale; retry",
+                            ));
+                        }
+                        Ok(self.histogram_process_part(
+                            pe,
+                            &bucket_starts,
+                            bucket_ms,
+                            bloom_lookups,
+                        ))
+                    })
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::WouldBlock,
+                            "histogram snapshot overlapped a part merge; retry",
+                        )
+                    })??
             })
+            .collect::<std::io::Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|(_, rows)| *rows > 0)
             .collect();
 
         // Merge parallel results into final buckets.
@@ -3650,28 +3716,48 @@ impl QueryExecutor {
             .map(|i| aligned_start + (i as u64) * bucket_ms)
             .collect();
 
-        // Process parts in parallel.
+        // Process parts in parallel under read locks. A merge overlap is
+        // surfaced as WouldBlock rather than returning a partial histogram.
         let part_results: Vec<(Vec<u64>, u64)> = filtered_parts
             .par_iter()
-            .filter_map(|pe| {
+            .map(|pe| {
                 if pe.path.join(".merging").exists() {
-                    return None;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "filtered histogram overlapped a part merge; retry",
+                    ));
                 }
-                let result = self.histogram_filtered_part(
-                    pe,
-                    &bucket_starts,
-                    bucket_ms,
-                    &ast_filters,
-                    &resolved_filters,
-                    &bloom_lookups,
-                    &bloom_list_lookups,
-                    &filter_col_names,
-                );
-                match result {
-                    Ok((counts, rows)) if rows > 0 => Some((counts, rows)),
-                    _ => None,
-                }
+                let result = self
+                    .part_locks
+                    .with_read(&pe.path, || {
+                        if !pe.path.exists() {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::WouldBlock,
+                                "filtered histogram part snapshot became stale; retry",
+                            ));
+                        }
+                        self.histogram_filtered_part(
+                            pe,
+                            &bucket_starts,
+                            bucket_ms,
+                            &ast_filters,
+                            &resolved_filters,
+                            &bloom_lookups,
+                            &bloom_list_lookups,
+                            &filter_col_names,
+                        )
+                    })
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::WouldBlock,
+                            "filtered histogram overlapped a part merge; retry",
+                        )
+                    })??;
+                Ok(result)
             })
+            .collect::<std::io::Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|(_, rows)| *rows > 0)
             .collect();
 
         // Merge.

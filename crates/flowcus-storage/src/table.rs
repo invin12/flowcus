@@ -112,6 +112,13 @@ fn walk_parts_recursive(
         } else if let Some((format_version, generation, pmin, pmax, seq)) =
             part::parse_part_dir_name_versioned(&name)
         {
+            // A merged part is not visible until its durable source-retirement
+            // journal has completed. This prevents double counting while a
+            // merge is committing or awaiting crash recovery.
+            if entry.path().join(".merging").exists() {
+                continue;
+            }
+
             // Scan-limit: skip parts entirely outside the query range
             if let Some(qmax) = time_max {
                 if pmin > qmax {

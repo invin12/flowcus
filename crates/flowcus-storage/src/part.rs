@@ -932,18 +932,57 @@ impl PartWriter {
         Ok(())
     }
 
-    /// Finalize the part: write metadata files, fsync, and atomically rename
-    /// from `.inprogress` to the final path.
+    /// Finalize a regular part: write metadata, fsync, and atomically publish it.
     pub fn finish(self, metadata: &PartMetadata) -> std::io::Result<PathBuf> {
+        self.finish_inner(metadata, None)
+    }
+
+    /// Finalize a merge output with its recovery journal already inside the
+    /// staging directory. The journal and data become visible atomically with
+    /// the directory rename, so readers can never discover an unjournaled
+    /// merged part alongside its source parts.
+    pub fn finish_with_merge_journal(
+        self,
+        metadata: &PartMetadata,
+        journal: &str,
+    ) -> std::io::Result<PathBuf> {
+        self.finish_inner(metadata, Some(journal))
+    }
+
+    fn finish_inner(
+        self,
+        metadata: &PartMetadata,
+        journal: Option<&str>,
+    ) -> std::io::Result<PathBuf> {
         write_meta_bin(&self.inprogress_dir.join("meta.bin"), metadata)?;
+        let verified_meta = read_meta_bin(&self.inprogress_dir.join("meta.bin"))?;
+        if verified_meta.row_count != metadata.row_count {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "part metadata row-count verification failed before publication",
+            ));
+        }
         write_column_index(
             &self.inprogress_dir.join("column_index.bin"),
             &self.index_entries,
         )?;
         write_schema_bin(&self.inprogress_dir.join("schema.bin"), &metadata.schema)?;
 
-        // Fsync in-progress directory so all data is durable before rename.
-        Self::fsync_dir(&self.inprogress_dir)?;
+        if let Some(journal) = journal {
+            let marker_path = self.inprogress_dir.join(".merging");
+            let mut marker = std::fs::File::create(&marker_path)?;
+            marker.write_all(journal.as_bytes())?;
+            marker.sync_all()?;
+        }
+
+        // Merge sources are not retired until this output is durable. Sync
+        // every file as well as directory entries before publishing the
+        // journaled part; syncing only the directory does not flush file data.
+        if journal.is_some() {
+            Self::fsync_tree(&self.inprogress_dir)?;
+        } else {
+            Self::fsync_dir(&self.inprogress_dir)?;
+        }
 
         let final_dir = self.final_dir.clone();
         let columns = self.index_entries.len();
@@ -953,6 +992,9 @@ impl PartWriter {
         std::fs::rename(&self.inprogress_dir, &final_dir).inspect_err(|_| {
             let _ = std::fs::remove_dir_all(&self.inprogress_dir);
         })?;
+        if let Some(parent) = final_dir.parent() {
+            Self::fsync_dir(parent)?;
+        }
 
         debug!(
             path = %final_dir.display(),
@@ -963,6 +1005,19 @@ impl PartWriter {
         );
 
         Ok(final_dir)
+    }
+
+    fn fsync_tree(dir: &Path) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                Self::fsync_tree(&path)?;
+            } else {
+                std::fs::File::open(&path)?.sync_all()?;
+            }
+        }
+        Self::fsync_dir(dir)
     }
 
     fn fsync_dir(dir: &Path) -> std::io::Result<()> {
