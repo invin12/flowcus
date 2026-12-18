@@ -3584,7 +3584,8 @@ impl QueryExecutor {
                         "histogram snapshot overlapped a part merge; retry",
                     ));
                 }
-                self.part_locks
+                Ok(self
+                    .part_locks
                     .with_read(&pe.path, || {
                         if !pe.path.exists() {
                             return Err(std::io::Error::new(
@@ -3604,7 +3605,7 @@ impl QueryExecutor {
                             std::io::ErrorKind::WouldBlock,
                             "histogram snapshot overlapped a part merge; retry",
                         )
-                    })??
+                    })??)
             })
             .collect::<std::io::Result<Vec<_>>>()?
             .into_iter()
