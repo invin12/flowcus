@@ -5076,13 +5076,23 @@ mod tests {
             "protocolIdentifier".to_string(),
             ColumnBuffer::U8(vec![6, 17, 6]),
         );
+        columns.insert(
+            "octetDeltaCount".to_string(),
+            ColumnBuffer::U64(vec![100, 200, 300]),
+        );
         let part_columns = vec![columns];
         let matching_indices = vec![(0, 0), (0, 1), (0, 2)];
         let keys = vec![GroupByKey::Field("proto".to_string())];
-        let functions = vec![AggCall {
-            func: AggFunc::Count,
-            field: None,
-        }];
+        let functions = vec![
+            AggCall {
+                func: AggFunc::Count,
+                field: None,
+            },
+            AggCall {
+                func: AggFunc::Sum,
+                field: Some("bytes".to_string()),
+            },
+        ];
 
         let (output_columns, rows) = executor.execute_group_by_columnar(
             &keys,
@@ -5092,13 +5102,24 @@ mod tests {
             &matching_indices,
         );
 
-        assert_eq!(output_columns, vec!["protocolIdentifier", "count()"]);
-        let counts: HashMap<u64, u64> = rows
+        assert_eq!(
+            output_columns,
+            vec!["protocolIdentifier", "count()", "sum(bytes)"]
+        );
+        let results: HashMap<u64, (u64, f64)> = rows
             .into_iter()
-            .map(|row| (row[0].as_u64().unwrap(), row[1].as_u64().unwrap()))
+            .map(|row| {
+                (
+                    row[0].as_u64().unwrap(),
+                    (
+                        row[1].as_u64().unwrap(),
+                        row[2].as_f64().unwrap(),
+                    ),
+                )
+            })
             .collect();
-        assert_eq!(counts.get(&6), Some(&2));
-        assert_eq!(counts.get(&17), Some(&1));
+        assert_eq!(results.get(&6), Some(&(2, 400.0)));
+        assert_eq!(results.get(&17), Some(&(1, 200.0)));
     }
 
     #[test]
