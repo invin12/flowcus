@@ -1850,6 +1850,31 @@ impl AggAccumulator {
     }
 }
 
+/// Read numeric aggregate input without converting it to serde_json::Value.
+fn column_numeric_value(column: &ColumnBuffer, row_idx: usize) -> (f64, u64) {
+    match column {
+        ColumnBuffer::U8(values) => values
+            .get(row_idx)
+            .map(|value| (*value as f64, u64::from(*value)))
+            .unwrap_or((0.0, 0)),
+        ColumnBuffer::U16(values) => values
+            .get(row_idx)
+            .map(|value| (*value as f64, u64::from(*value)))
+            .unwrap_or((0.0, 0)),
+        ColumnBuffer::U32(values) => values
+            .get(row_idx)
+            .map(|value| (*value as f64, u64::from(*value)))
+            .unwrap_or((0.0, 0)),
+        ColumnBuffer::U64(values) => values
+            .get(row_idx)
+            .map(|value| (*value as f64, *value))
+            .unwrap_or((0.0, 0)),
+        // These types are represented as strings/compound values in query JSON,
+        // so the previous JSON-based aggregation treated them as zero.
+        ColumnBuffer::U128(_) | ColumnBuffer::Mac(_) | ColumnBuffer::VarLen { .. } => (0.0, 0),
+    }
+}
+
 fn json_f64(v: f64) -> serde_json::Value {
     serde_json::Number::from_f64(v)
         .map(serde_json::Value::Number)
@@ -2760,9 +2785,34 @@ impl QueryExecutor {
             return self.apply_aggregation_hashmap(query, output_columns, &hash_rows);
         }
 
-        // For columnar aggregate data, reconstruct HashMap rows from the column
-        // buffers. This is the path for aggregate queries that used ColumnarData.
+        // Group-by can operate directly on typed column buffers. Avoid
+        // materializing one HashMap<String, Value> per matching input row.
         if !agg_matching_indices.is_empty() {
+            if let Some((keys, functions)) = query.stages.iter().find_map(|stage| {
+                if let Stage::Aggregate(AggExpr::GroupBy { keys, functions }) = stage {
+                    Some((keys, functions))
+                } else {
+                    None
+                }
+            }) {
+                let limit = query.stages.iter().find_map(|stage| {
+                    if let Stage::Aggregate(AggExpr::Limit(n)) = stage {
+                        Some(*n)
+                    } else {
+                        None
+                    }
+                });
+                return self.execute_group_by_columnar(
+                    keys,
+                    functions,
+                    limit,
+                    agg_part_columns,
+                    agg_matching_indices,
+                );
+            }
+
+            // Keep the existing implementation for TopN and Sort until their
+            // dedicated columnar implementations are introduced.
             let hash_rows: Vec<HashMap<String, serde_json::Value>> = agg_matching_indices
                 .iter()
                 .map(|(part_idx, row_idx)| {
@@ -2852,6 +2902,165 @@ impl QueryExecutor {
             };
             (output_columns.to_vec(), result_rows)
         }
+    }
+
+    /// Execute GROUP BY directly against typed column buffers.
+    ///
+    /// Only group-key values are converted to JSON (once per input row); aggregate
+    /// inputs are read as native integers, avoiding per-row HashMaps and JSON values.
+    fn execute_group_by_columnar(
+        &self,
+        keys: &[GroupByKey],
+        functions: &[AggCall],
+        limit: Option<u64>,
+        part_columns: &[HashMap<String, ColumnBuffer>],
+        matching_indices: &[(usize, u32)],
+    ) -> (Vec<String>, Vec<Vec<serde_json::Value>>) {
+        let mut groups: HashMap<String, (Vec<serde_json::Value>, Vec<AggAccumulator>)> =
+            HashMap::new();
+
+        for (part_idx, row_idx) in matching_indices {
+            let columns = &part_columns[*part_idx];
+            let row_idx = *row_idx as usize;
+            let mut key_parts = Vec::with_capacity(keys.len());
+            let mut key_values = Vec::with_capacity(keys.len());
+
+            for group_key in keys {
+                let (column_name, value) = match group_key {
+                    GroupByKey::Field(name) => {
+                        let resolved = resolve_field_name(name);
+                        let value = columns
+                            .get(resolved)
+                            .map(|column| column_to_json(column, row_idx, resolved))
+                            .unwrap_or(serde_json::Value::Null);
+                        (resolved.to_string(), value)
+                    }
+                    GroupByKey::Subnet { field, prefix_len } => {
+                        let resolved = resolve_field_name(field);
+                        let value = columns
+                            .get(resolved)
+                            .map(|column| column_to_json(column, row_idx, resolved))
+                            .unwrap_or(serde_json::Value::Null);
+                        let masked = if let Some(address) = value.as_str() {
+                            if let Ok(ip) = address.parse::<std::net::Ipv4Addr>() {
+                                let bits = u32::from(ip);
+                                let mask = if *prefix_len >= 32 {
+                                    u32::MAX
+                                } else {
+                                    u32::MAX << (32 - prefix_len)
+                                };
+                                let masked_ip = std::net::Ipv4Addr::from(bits & mask);
+                                serde_json::Value::String(format!("{masked_ip}/{prefix_len}"))
+                            } else {
+                                value
+                            }
+                        } else {
+                            value
+                        };
+                        (format!("{resolved}/{prefix_len}"), masked)
+                    }
+                    GroupByKey::TimeBucket(duration) => {
+                        let value = columns
+                            .get("flowcusExportTime")
+                            .map(|column| {
+                                column_to_json(column, row_idx, "flowcusExportTime")
+                            })
+                            .unwrap_or(serde_json::Value::Null);
+                        let bucketed = if let Some(timestamp) = value.as_u64() {
+                            let seconds = duration_to_secs(duration);
+                            if seconds == 0 {
+                                value
+                            } else {
+                                serde_json::Value::Number(serde_json::Number::from(
+                                    (timestamp / seconds) * seconds,
+                                ))
+                            }
+                        } else {
+                            value
+                        };
+                        ("time_bucket".to_string(), bucketed)
+                    }
+                };
+                key_parts.push(format!("{value}"));
+                key_values.push(value);
+            }
+
+            let key = key_parts.join("|");
+            let entry = groups.entry(key).or_insert_with(|| {
+                (
+                    key_values,
+                    functions
+                        .iter()
+                        .map(|_| AggAccumulator::default())
+                        .collect(),
+                )
+            });
+
+            for (index, function) in functions.iter().enumerate() {
+                let (value, raw) = if let Some(field) = function.field.as_deref() {
+                    let resolved = resolve_field_name(field);
+                    columns
+                        .get(resolved)
+                        .map(|column| column_numeric_value(column, row_idx))
+                        .unwrap_or((0.0, 0))
+                } else {
+                    (1.0, 0)
+                };
+                entry.1[index].accumulate(value, raw, function.func);
+            }
+        }
+
+        let mut column_names = Vec::with_capacity(keys.len() + functions.len());
+        for group_key in keys {
+            match group_key {
+                GroupByKey::Field(name) => {
+                    column_names.push(resolve_field_name(name).to_string());
+                }
+                GroupByKey::Subnet { field, prefix_len } => {
+                    column_names.push(format!("{}/{prefix_len}", resolve_field_name(field)));
+                }
+                GroupByKey::TimeBucket(_) => column_names.push("time_bucket".to_string()),
+            }
+        }
+        for function in functions {
+            let name = match (&function.func, &function.field) {
+                (func, Some(field)) => format!("{func:?}({field})").to_lowercase(),
+                (func, None) => format!("{func:?}()").to_lowercase(),
+            };
+            column_names.push(name);
+        }
+
+        let mut result_rows: Vec<Vec<serde_json::Value>> = groups
+            .into_values()
+            .map(|(mut key_values, accumulators)| {
+                for (index, function) in functions.iter().enumerate() {
+                    key_values.push(accumulators[index].result(function.func));
+                }
+                key_values
+            })
+            .collect();
+
+        if !functions.is_empty() {
+            let aggregate_column_index = keys.len();
+            result_rows.sort_by(|left, right| {
+                let left_value = left
+                    .get(aggregate_column_index)
+                    .and_then(|value| value.as_f64())
+                    .unwrap_or(0.0);
+                let right_value = right
+                    .get(aggregate_column_index)
+                    .and_then(|value| value.as_f64())
+                    .unwrap_or(0.0);
+                right_value
+                    .partial_cmp(&left_value)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
+        if let Some(limit) = limit {
+            result_rows.truncate(limit as usize);
+        }
+
+        (column_names, result_rows)
     }
 
     fn execute_group_by(
