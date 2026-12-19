@@ -3164,8 +3164,6 @@ impl QueryExecutor {
     }
 
 
-    }
-
     fn execute_group_by_columnar(
         &self,
         keys: &[GroupByKey],
