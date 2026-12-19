@@ -2937,7 +2937,7 @@ impl QueryExecutor {
             let mut key_values = Vec::with_capacity(keys.len());
 
             for group_key in keys {
-                let (column_name, value) = match group_key {
+                let (_column_name, value) = match group_key {
                     GroupByKey::Field(name) => {
                         let resolved = resolve_field_name(name);
                         let value = columns
