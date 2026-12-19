@@ -781,6 +781,15 @@ fn collect_referenced_columns(query: &Query) -> Vec<String> {
 }
 
 
+/// Whether a query needs every column from each part.
+fn should_read_all_columns(
+    is_aggregate: bool,
+    has_select_stage: bool,
+    has_select_all: bool,
+) -> bool {
+    !is_aggregate && (!has_select_stage || has_select_all)
+}
+
 /// Select the columns that must be decoded from a part. Aggregate queries pass
 /// only the fields referenced by filters, grouping keys, and aggregate calls.
 fn select_part_output_columns(
@@ -1980,12 +1989,12 @@ impl QueryExecutor {
         // Aggregate queries without SELECT only need columns referenced by
         // filters, grouping keys, and aggregate functions. Reading every
         // column here needlessly decodes and retains the complete part.
-        let needs_all_columns = !has_aggregate_stage
-            && (!has_select_stage
-                || query
-                    .stages
-                    .iter()
-                    .any(|s| matches!(s, Stage::Select(SelectExpr::All | SelectExpr::AllExcept(_)))));
+        let has_select_all = query
+            .stages
+            .iter()
+            .any(|s| matches!(s, Stage::Select(SelectExpr::All | SelectExpr::AllExcept(_))));
+        let needs_all_columns =
+            should_read_all_columns(has_aggregate_stage, has_select_stage, has_select_all);
         plan.columns_to_read = referenced_cols.clone();
 
         // Step 4: Extract filters and pre-resolve constants
@@ -4854,7 +4863,9 @@ mod tests {
             "flowcusExportTime".to_string(),
         ];
 
-        let selected = select_part_output_columns(&available, &referenced, false);
+        let needs_all = should_read_all_columns(true, false, false);
+        assert!(!needs_all, "aggregate query without SELECT must not read all columns");
+        let selected = select_part_output_columns(&available, &referenced, needs_all);
 
         assert_eq!(
             selected,
