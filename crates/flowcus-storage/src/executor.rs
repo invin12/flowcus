@@ -1851,7 +1851,18 @@ impl AggAccumulator {
 }
 
 /// Read numeric aggregate input without converting it to serde_json::Value.
-fn column_numeric_value(column: &ColumnBuffer, row_idx: usize) -> (f64, u64) {
+fn column_numeric_value(column: &ColumnBuffer, row_idx: usize, column_name: &str) -> (f64, u64) {
+    // Match column_to_json semantics: IPv4 columns are strings, not numeric
+    // JSON values, so the previous aggregation path treated them as zero.
+    if column_name.contains("IPv4")
+        || column_name.contains("Ipv4")
+        || column_name == "src"
+        || column_name == "dst"
+        || column_name == "nexthop"
+    {
+        return (0.0, 0);
+    }
+
     match column {
         ColumnBuffer::U8(values) => values
             .get(row_idx)
@@ -3001,7 +3012,7 @@ impl QueryExecutor {
                     let resolved = resolve_field_name(field);
                     columns
                         .get(resolved)
-                        .map(|column| column_numeric_value(column, row_idx))
+                        .map(|column| column_numeric_value(column, row_idx, resolved))
                         .unwrap_or((0.0, 0))
                 } else {
                     (1.0, 0)
@@ -5092,14 +5103,21 @@ mod tests {
 
     #[test]
     fn column_numeric_value_reads_native_integer_buffers() {
-        assert_eq!(column_numeric_value(&ColumnBuffer::U8(vec![6]), 0), (6.0, 6));
         assert_eq!(
-            column_numeric_value(&ColumnBuffer::U32(vec![65_000]), 0),
+            column_numeric_value(&ColumnBuffer::U8(vec![6]), 0, "protocolIdentifier"),
+            (6.0, 6)
+        );
+        assert_eq!(
+            column_numeric_value(&ColumnBuffer::U32(vec![65_000]), 0, "bgpSourceAsNumber"),
             (65_000.0, 65_000)
         );
         assert_eq!(
-            column_numeric_value(&ColumnBuffer::U64(vec![u64::MAX]), 0),
+            column_numeric_value(&ColumnBuffer::U64(vec![u64::MAX]), 0, "octetDeltaCount"),
             (u64::MAX as f64, u64::MAX)
+        );
+        assert_eq!(
+            column_numeric_value(&ColumnBuffer::U32(vec![0x0a00_0001]), 0, "sourceIPv4Address"),
+            (0.0, 0)
         );
     }
 
