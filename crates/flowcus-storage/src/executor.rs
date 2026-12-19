@@ -1786,6 +1786,86 @@ pub fn bloom_lookup_list_bytes(filter: &FilterExpr) -> Vec<(String, Vec<Vec<u8>>
 // Aggregation
 // ---------------------------------------------------------------------------
 
+/// Hashable structural representation of a JSON group-by value.
+///
+/// serde_json::Value does not implement Hash. Keep JSON type information in the
+/// key so strings containing separators cannot collide with adjacent key parts.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum GroupByValue {
+    Null,
+    Bool(bool),
+    Number(GroupByNumber),
+    String(String),
+    Array(Vec<GroupByValue>),
+    Object(Vec<(String, GroupByValue)>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum GroupByNumber {
+    Unsigned(u64),
+    Signed(i64),
+    // Store the exact IEEE-754 representation. This keeps 1 and 1.0 distinct,
+    // matching the previous serde_json::Value display-based group key.
+    Float(u64),
+}
+
+impl GroupByValue {
+    fn from_json(value: serde_json::Value) -> Self {
+        match value {
+            serde_json::Value::Null => Self::Null,
+            serde_json::Value::Bool(value) => Self::Bool(value),
+            serde_json::Value::Number(number) => {
+                let number = if let Some(value) = number.as_u64() {
+                    GroupByNumber::Unsigned(value)
+                } else if let Some(value) = number.as_i64() {
+                    GroupByNumber::Signed(value)
+                } else {
+                    // serde_json numbers are finite; from_f64 therefore succeeds.
+                    GroupByNumber::Float(number.as_f64().unwrap().to_bits())
+                };
+                Self::Number(number)
+            }
+            serde_json::Value::String(value) => Self::String(value),
+            serde_json::Value::Array(values) => Self::Array(
+                values.into_iter().map(Self::from_json).collect(),
+            ),
+            serde_json::Value::Object(values) => Self::Object(
+                values
+                    .into_iter()
+                    .map(|(key, value)| (key, Self::from_json(value)))
+                    .collect(),
+            ),
+        }
+    }
+
+    fn into_json(self) -> serde_json::Value {
+        match self {
+            Self::Null => serde_json::Value::Null,
+            Self::Bool(value) => serde_json::Value::Bool(value),
+            Self::Number(number) => {
+                let number = match number {
+                    GroupByNumber::Unsigned(value) => serde_json::Number::from(value),
+                    GroupByNumber::Signed(value) => serde_json::Number::from(value),
+                    GroupByNumber::Float(bits) => {
+                        serde_json::Number::from_f64(f64::from_bits(bits)).unwrap()
+                    }
+                };
+                serde_json::Value::Number(number)
+            }
+            Self::String(value) => serde_json::Value::String(value),
+            Self::Array(values) => serde_json::Value::Array(
+                values.into_iter().map(Self::into_json).collect(),
+            ),
+            Self::Object(values) => serde_json::Value::Object(
+                values
+                    .into_iter()
+                    .map(|(key, value)| (key, value.into_json()))
+                    .collect(),
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 struct AggAccumulator {
     sum: f64,
@@ -2335,7 +2415,7 @@ impl QueryExecutor {
             let aggregate_limit = query.stages.iter().find_map(|stage| {
                 if let Stage::Aggregate(AggExpr::Limit(n)) = stage { Some(*n) } else { None }
             });
-            let mut groups: HashMap<String, (Vec<serde_json::Value>, Vec<AggAccumulator>)> =
+            let mut groups: HashMap<Vec<GroupByValue>, Vec<AggAccumulator>> =
                 HashMap::new();
             let scan_start = Instant::now();
             let mut parts_scanned_count = 0usize;
@@ -3008,12 +3088,11 @@ impl QueryExecutor {
         functions: &[AggCall],
         columns: &HashMap<String, ColumnBuffer>,
         matching_indices: &[u32],
-        groups: &mut HashMap<String, (Vec<serde_json::Value>, Vec<AggAccumulator>)>,
+        groups: &mut HashMap<Vec<GroupByValue>, Vec<AggAccumulator>>,
     ) {
         for row_idx in matching_indices {
             let row_idx = *row_idx as usize;
-            let mut key_parts = Vec::with_capacity(keys.len());
-            let mut key_values = Vec::with_capacity(keys.len());
+            let mut key = Vec::with_capacity(keys.len());
 
             for group_key in keys {
                 let (_column_name, value) = match group_key {
@@ -3071,19 +3150,14 @@ impl QueryExecutor {
                         ("time_bucket".to_string(), bucketed)
                     }
                 };
-                key_parts.push(format!("{value}"));
-                key_values.push(value);
+                key.push(GroupByValue::from_json(value));
             }
 
-            let key = key_parts.join("|");
             let entry = groups.entry(key).or_insert_with(|| {
-                (
-                    key_values,
-                    functions
-                        .iter()
-                        .map(|_| AggAccumulator::default())
-                        .collect(),
-                )
+                functions
+                    .iter()
+                    .map(|_| AggAccumulator::default())
+                    .collect()
             });
 
             for (index, function) in functions.iter().enumerate() {
@@ -3096,7 +3170,7 @@ impl QueryExecutor {
                 } else {
                     (1.0, 0)
                 };
-                entry.1[index].accumulate(value, raw, function.func);
+                entry[index].accumulate(value, raw, function.func);
             }
         }
 
@@ -3108,7 +3182,7 @@ impl QueryExecutor {
         keys: &[GroupByKey],
         functions: &[AggCall],
         limit: Option<u64>,
-        groups: HashMap<String, (Vec<serde_json::Value>, Vec<AggAccumulator>)>,
+        groups: HashMap<Vec<GroupByValue>, Vec<AggAccumulator>>,
     ) -> (Vec<String>, Vec<Vec<serde_json::Value>>) {
         let mut column_names = Vec::with_capacity(keys.len() + functions.len());
         for group_key in keys {
@@ -3131,12 +3205,14 @@ impl QueryExecutor {
         }
 
         let mut result_rows: Vec<Vec<serde_json::Value>> = groups
-            .into_values()
-            .map(|(mut key_values, accumulators)| {
+            .into_iter()
+            .map(|(key, accumulators)| {
+                let mut row: Vec<serde_json::Value> =
+                    key.into_iter().map(GroupByValue::into_json).collect();
                 for (index, function) in functions.iter().enumerate() {
-                    key_values.push(accumulators[index].result(function.func));
+                    row.push(accumulators[index].result(function.func));
                 }
-                key_values
+                row
             })
             .collect();
 
@@ -3188,7 +3264,7 @@ impl QueryExecutor {
         rows: &[HashMap<String, serde_json::Value>],
         limit: Option<u64>,
     ) -> (Vec<String>, Vec<Vec<serde_json::Value>>) {
-        let mut groups: HashMap<String, (Vec<serde_json::Value>, Vec<AggAccumulator>)> =
+        let mut groups: HashMap<Vec<GroupByValue>, Vec<AggAccumulator>> =
             HashMap::new();
 
         for row in rows {
@@ -6285,4 +6361,63 @@ mod tests {
         assert!(evaluate_resolved_filter(&resolved, 0, &columns));
         assert!(!evaluate_resolved_filter(&resolved, 1, &columns));
     }
+
+    #[test]
+    fn group_by_structural_keys_do_not_collide_on_separator_strings() {
+        let left = vec![
+            GroupByValue::from_json(serde_json::json!("a|b")),
+            GroupByValue::from_json(serde_json::json!("c")),
+        ];
+        let right = vec![
+            GroupByValue::from_json(serde_json::json!("a")),
+            GroupByValue::from_json(serde_json::json!("b|c")),
+        ];
+
+        let mut groups = HashMap::new();
+        groups.insert(left, 1);
+        groups.insert(right, 2);
+
+        assert_eq!(groups.len(), 2);
+    }
+
+    #[test]
+    fn group_by_structural_keys_preserve_json_value_types() {
+        let values = [
+            serde_json::Value::Null,
+            serde_json::json!(false),
+            serde_json::json!(1),
+            serde_json::json!(1.0),
+            serde_json::json!("1"),
+            serde_json::json!([1, "1"]),
+            serde_json::json!({"value": 1}),
+        ];
+
+        let keys: Vec<_> = values
+            .iter()
+            .cloned()
+            .map(GroupByValue::from_json)
+            .collect();
+
+        for (index, key) in keys.iter().enumerate() {
+            assert!(
+                keys.iter().enumerate().all(|(other_index, other)| {
+                    index == other_index || key != other
+                }),
+                "distinct JSON values must remain distinct group keys"
+            );
+        }
+
+        for (value, key) in values.into_iter().zip(keys) {
+            assert_eq!(key.into_json(), value);
+        }
+    }
+
+    #[test]
+    fn group_by_structural_keys_keep_integer_and_float_distinct() {
+        let integer = GroupByValue::from_json(serde_json::json!(1));
+        let float = GroupByValue::from_json(serde_json::json!(1.0));
+
+        assert_ne!(integer, float);
+    }
+
 }
