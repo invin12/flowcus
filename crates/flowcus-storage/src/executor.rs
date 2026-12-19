@@ -787,7 +787,7 @@ fn should_read_all_columns(
     has_select_stage: bool,
     has_select_all: bool,
 ) -> bool {
-    !is_aggregate && (!has_select_stage || has_select_all)
+    has_select_all || (!is_aggregate && !has_select_stage)
 }
 
 /// Select the columns that must be decoded from a part. Aggregate queries pass
@@ -4876,6 +4876,11 @@ mod tests {
         );
         assert!(!selected.contains(&"applicationName".to_string()));
         assert!(!selected.contains(&"sourceIPv4Address".to_string()));
+    }
+
+    #[test]
+    fn explicit_select_all_still_reads_all_columns_for_aggregate() {
+        assert!(should_read_all_columns(true, true, true));
     }
 
     #[test]
