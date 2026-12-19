@@ -5058,6 +5058,52 @@ mod tests {
     }
 
     #[test]
+    fn columnar_group_by_counts_without_materializing_row_maps() {
+        let executor = QueryExecutor::new(Path::new("/tmp/flowcus-test"), 1024);
+        let mut columns = HashMap::new();
+        columns.insert(
+            "protocolIdentifier".to_string(),
+            ColumnBuffer::U8(vec![6, 17, 6]),
+        );
+        let part_columns = vec![columns];
+        let matching_indices = vec![(0, 0), (0, 1), (0, 2)];
+        let keys = vec![GroupByKey::Field("proto".to_string())];
+        let functions = vec![AggCall {
+            func: AggFunc::Count,
+            field: None,
+        }];
+
+        let (output_columns, rows) = executor.execute_group_by_columnar(
+            &keys,
+            &functions,
+            None,
+            &part_columns,
+            &matching_indices,
+        );
+
+        assert_eq!(output_columns, vec!["protocolIdentifier", "count()"]);
+        let counts: HashMap<u64, u64> = rows
+            .into_iter()
+            .map(|row| (row[0].as_u64().unwrap(), row[1].as_u64().unwrap()))
+            .collect();
+        assert_eq!(counts.get(&6), Some(&2));
+        assert_eq!(counts.get(&17), Some(&1));
+    }
+
+    #[test]
+    fn column_numeric_value_reads_native_integer_buffers() {
+        assert_eq!(column_numeric_value(&ColumnBuffer::U8(vec![6]), 0), (6.0, 6));
+        assert_eq!(
+            column_numeric_value(&ColumnBuffer::U32(vec![65_000]), 0),
+            (65_000.0, 65_000)
+        );
+        assert_eq!(
+            column_numeric_value(&ColumnBuffer::U64(vec![u64::MAX]), 0),
+            (u64::MAX as f64, u64::MAX)
+        );
+    }
+
+    #[test]
     fn aggregate_column_selection_excludes_unreferenced_columns() {
         let available = vec![
             "protocolIdentifier".to_string(),
