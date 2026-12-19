@@ -780,6 +780,25 @@ fn collect_referenced_columns(query: &Query) -> Vec<String> {
     cols
 }
 
+
+/// Select the columns that must be decoded from a part. Aggregate queries pass
+/// only the fields referenced by filters, grouping keys, and aggregate calls.
+fn select_part_output_columns(
+    available_columns: &[String],
+    referenced_columns: &[String],
+    needs_all_columns: bool,
+) -> Vec<String> {
+    if needs_all_columns {
+        available_columns.to_vec()
+    } else {
+        referenced_columns
+            .iter()
+            .filter(|column| available_columns.contains(column))
+            .cloned()
+            .collect()
+    }
+}
+
 /// Collect column names referenced by filter expressions.
 fn collect_filter_column_names(filters: &[&FilterExpr]) -> Vec<String> {
     let mut cols = Vec::new();
@@ -1950,11 +1969,23 @@ impl QueryExecutor {
         // Step 3: Determine columns to read
         let referenced_cols = collect_referenced_columns(query);
         let has_select_stage = query.stages.iter().any(|s| matches!(s, Stage::Select(_)));
-        let needs_all_columns = !has_select_stage
-            || query
-                .stages
-                .iter()
-                .any(|s| matches!(s, Stage::Select(SelectExpr::All | SelectExpr::AllExcept(_))));
+        let has_aggregate_stage = query.stages.iter().any(|s| {
+            matches!(
+                s,
+                Stage::Aggregate(AggExpr::GroupBy { .. })
+                    | Stage::Aggregate(AggExpr::TopN { .. })
+                    | Stage::Aggregate(AggExpr::Sort { .. })
+            )
+        });
+        // Aggregate queries without SELECT only need columns referenced by
+        // filters, grouping keys, and aggregate functions. Reading every
+        // column here needlessly decodes and retains the complete part.
+        let needs_all_columns = !has_aggregate_stage
+            && (!has_select_stage
+                || query
+                    .stages
+                    .iter()
+                    .any(|s| matches!(s, Stage::Select(SelectExpr::All | SelectExpr::AllExcept(_)))));
         plan.columns_to_read = referenced_cols.clone();
 
         // Step 4: Extract filters and pre-resolve constants
@@ -2016,14 +2047,7 @@ impl QueryExecutor {
         };
 
         // Step 6: Determine if this is an aggregate query
-        let is_aggregate = query.stages.iter().any(|s| {
-            matches!(
-                s,
-                Stage::Aggregate(AggExpr::GroupBy { .. })
-                    | Stage::Aggregate(AggExpr::TopN { .. })
-                    | Stage::Aggregate(AggExpr::Sort { .. })
-            )
-        });
+        let is_aggregate = has_aggregate_stage;
         let has_explicit_limit = query
             .stages
             .iter()
@@ -4665,15 +4689,8 @@ impl QueryExecutor {
         // ---------------------------------------------------------------
 
         // Determine which columns to output
-        let output_col_names: Vec<String> = if needs_all_columns {
-            available_columns.clone()
-        } else {
-            referenced_cols
-                .iter()
-                .filter(|c| available_columns.contains(c))
-                .cloned()
-                .collect()
-        };
+        let output_col_names =
+            select_part_output_columns(&available_columns, referenced_cols, needs_all_columns);
 
         // Parallel decode of remaining output columns not already decoded
         let remaining_cols: Vec<String> = output_col_names
@@ -4820,6 +4837,44 @@ mod tests {
             columns_to_read: Vec::new(),
             bytes_read: 0,
         }
+    }
+
+    #[test]
+    fn aggregate_column_selection_excludes_unreferenced_columns() {
+        let available = vec![
+            "protocolIdentifier".to_string(),
+            "flowcusExportTime".to_string(),
+            "sourceIPv4Address".to_string(),
+            "destinationIPv4Address".to_string(),
+            "octetDeltaCount".to_string(),
+            "applicationName".to_string(),
+        ];
+        let referenced = vec![
+            "protocolIdentifier".to_string(),
+            "flowcusExportTime".to_string(),
+        ];
+
+        let selected = select_part_output_columns(&available, &referenced, false);
+
+        assert_eq!(
+            selected,
+            vec![
+                "protocolIdentifier".to_string(),
+                "flowcusExportTime".to_string(),
+            ]
+        );
+        assert!(!selected.contains(&"applicationName".to_string()));
+        assert!(!selected.contains(&"sourceIPv4Address".to_string()));
+    }
+
+    #[test]
+    fn non_aggregate_without_select_still_reads_all_columns() {
+        let available = vec!["protocolIdentifier".to_string(), "applicationName".to_string()];
+        let referenced = vec!["protocolIdentifier".to_string()];
+
+        let selected = select_part_output_columns(&available, &referenced, true);
+
+        assert_eq!(selected, available);
     }
 
     #[test]
