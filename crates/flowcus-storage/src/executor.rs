@@ -3010,7 +3010,7 @@ impl QueryExecutor {
         matching_indices: &[u32],
         groups: &mut HashMap<String, (Vec<serde_json::Value>, Vec<AggAccumulator>)>,
     ) {
-            let columns = part_columns;
+        for row_idx in matching_indices {
             let row_idx = *row_idx as usize;
             let mut key_parts = Vec::with_capacity(keys.len());
             let mut key_values = Vec::with_capacity(keys.len());
