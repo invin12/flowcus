@@ -2183,6 +2183,7 @@ impl QueryExecutor {
         // instead of building JSON rows eagerly
         let mut agg_matching_indices: Vec<(usize, u32)> = Vec::new(); // (part_idx, row_idx)
         let mut agg_part_columns: Vec<HashMap<String, ColumnBuffer>> = Vec::new();
+        let mut streamed_group_by_result: Option<(Vec<String>, Vec<Vec<serde_json::Value>>)> = None;
 
         // ================================================================
         // TopN/Sort fast path: read only the sort field column, use a heap
@@ -2321,9 +2322,89 @@ impl QueryExecutor {
         // right after the ParallelScan header in the plan.
         let mut part_scan_steps: Vec<PlanStep> = Vec::new();
 
-        if is_aggregate {
+        let is_group_by_query = query.stages.iter().any(|stage| {
+            matches!(stage, Stage::Aggregate(AggExpr::GroupBy { .. }))
+        });
+        if is_aggregate && is_group_by_query {
+            // Process each part and fold it into one query-wide accumulator.
+            let (keys, functions) = query.stages.iter().find_map(|stage| {
+                if let Stage::Aggregate(AggExpr::GroupBy { keys, functions }) = stage {
+                    Some((keys, functions))
+                } else { None }
+            }).expect("GROUP BY stage was detected");
+            let aggregate_limit = query.stages.iter().find_map(|stage| {
+                if let Stage::Aggregate(AggExpr::Limit(n)) = stage { Some(*n) } else { None }
+            });
+            let mut groups: HashMap<String, (Vec<serde_json::Value>, Vec<AggAccumulator>)> =
+                HashMap::new();
+            let scan_start = Instant::now();
+            let mut parts_scanned_count = 0usize;
+
+            for part_entry in &filtered_parts {
+                let part_start = Instant::now();
+                let mut local_plan = ExecutionPlan::default();
+                let path = part_entry.path.file_name()
+                    .map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let result = process_one_part(part_entry, &mut local_plan, None)
+                    .unwrap_or(ProcessPartResult::SkippedMerge);
+                let part_dur = u64::try_from(part_start.elapsed().as_micros()).ok();
+                let (rows_scanned, rows_matched) = match &result {
+                    ProcessPartResult::Rows { rows_scanned, total_matching, .. } =>
+                        (*rows_scanned, *total_matching),
+                    ProcessPartResult::ColumnarData { rows_scanned, matching_indices, .. } =>
+                        (*rows_scanned, matching_indices.len() as u64),
+                    _ => (0, 0),
+                };
+                part_scan_steps.push(PlanStep::PartScan {
+                    part: path, rows_scanned, rows_matched,
+                    bytes_read: local_plan.bytes_read, duration_us: part_dur,
+                });
+                parts_scanned_count += 1;
+
+                match result {
+                    ProcessPartResult::ColumnarData { columns, matching_indices, rows_scanned, .. } => {
+                        total_rows_scanned += rows_scanned;
+                        total_matching_rows += matching_indices.len() as u64;
+                        if total_matching_rows > self.max_aggregate_rows as u64 {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::Other,
+                                format!("Aggregate query matched {} rows, exceeding limit of {}. Narrow the time range or add filters.", total_matching_rows, self.max_aggregate_rows),
+                            ));
+                        }
+                        self.accumulate_group_by_columnar_part(
+                            keys, functions, &columns, &matching_indices, &mut groups,
+                        );
+                        // Part-local decoded buffers are released at the end of this arm.
+                    }
+                    ProcessPartResult::Rows { rows_scanned, total_matching, .. } => {
+                        total_rows_scanned += rows_scanned;
+                        total_matching_rows += total_matching;
+                        if total_matching_rows > self.max_aggregate_rows as u64 {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::Other,
+                                format!("Aggregate query matched {} rows, exceeding limit of {}. Narrow the time range or add filters.", total_matching_rows, self.max_aggregate_rows),
+                            ));
+                        }
+                    }
+                    ProcessPartResult::Skipped => parts_skipped_by_index += 1,
+                    ProcessPartResult::SkippedMerge => parts_skipped_by_merge += 1,
+                }
+                plan.steps.extend(local_plan.steps);
+                plan.bytes_read += local_plan.bytes_read;
+                plan.granules_skipped_by_bloom += local_plan.granules_skipped_by_bloom;
+                plan.granules_skipped_by_marks += local_plan.granules_skipped_by_marks;
+            }
+            let scan_us = u64::try_from(scan_start.elapsed().as_micros()).ok();
+            plan.steps.push(PlanStep::ParallelScan {
+                parts_count: parts_scanned_count, duration_us: scan_us,
+            });
+            plan.steps.extend(part_scan_steps);
+            streamed_group_by_result = Some(
+                self.finish_group_by_columnar(keys, functions, aggregate_limit, groups)
+            );
+        } else if is_aggregate {
             // ================================================================
-            // Aggregate queries: parallel scan — must process ALL parts.
+            // Other aggregate queries: parallel scan — must process ALL parts.
             // ================================================================
             struct ParPartResult {
                 result: ProcessPartResult,
@@ -2466,7 +2547,9 @@ impl QueryExecutor {
 
         // Step 9: Apply aggregation or finalize results
         let agg_start = Instant::now();
-        let (result_columns, result_rows) = if is_aggregate {
+        let (result_columns, result_rows) = if let Some(result) = streamed_group_by_result {
+            result
+        } else if is_aggregate {
             self.apply_aggregation_columnar(
                 query,
                 &output_columns,
@@ -2919,19 +3002,15 @@ impl QueryExecutor {
     ///
     /// Only group-key values are converted to JSON (once per input row); aggregate
     /// inputs are read as native integers, avoiding per-row HashMaps and JSON values.
-    fn execute_group_by_columnar(
+    fn accumulate_group_by_columnar_part(
         &self,
         keys: &[GroupByKey],
         functions: &[AggCall],
-        limit: Option<u64>,
-        part_columns: &[HashMap<String, ColumnBuffer>],
-        matching_indices: &[(usize, u32)],
-    ) -> (Vec<String>, Vec<Vec<serde_json::Value>>) {
-        let mut groups: HashMap<String, (Vec<serde_json::Value>, Vec<AggAccumulator>)> =
-            HashMap::new();
-
-        for (part_idx, row_idx) in matching_indices {
-            let columns = &part_columns[*part_idx];
+        columns: &HashMap<String, ColumnBuffer>,
+        matching_indices: &[u32],
+        groups: &mut HashMap<String, (Vec<serde_json::Value>, Vec<AggAccumulator>)>,
+    ) {
+            let columns = part_columns;
             let row_idx = *row_idx as usize;
             let mut key_parts = Vec::with_capacity(keys.len());
             let mut key_values = Vec::with_capacity(keys.len());
@@ -3021,6 +3100,16 @@ impl QueryExecutor {
             }
         }
 
+
+    }
+
+    fn finish_group_by_columnar(
+        &self,
+        keys: &[GroupByKey],
+        functions: &[AggCall],
+        limit: Option<u64>,
+        groups: HashMap<String, (Vec<serde_json::Value>, Vec<AggAccumulator>)>,
+    ) -> (Vec<String>, Vec<Vec<serde_json::Value>>) {
         let mut column_names = Vec::with_capacity(keys.len() + functions.len());
         for group_key in keys {
             match group_key {
@@ -3072,6 +3161,26 @@ impl QueryExecutor {
         }
 
         (column_names, result_rows)
+    }
+
+
+    }
+
+    fn execute_group_by_columnar(
+        &self,
+        keys: &[GroupByKey],
+        functions: &[AggCall],
+        limit: Option<u64>,
+        part_columns: &[HashMap<String, ColumnBuffer>],
+        matching_indices: &[(usize, u32)],
+    ) -> (Vec<String>, Vec<Vec<serde_json::Value>>) {
+        let mut groups = HashMap::new();
+        for (part_idx, row_idx) in matching_indices {
+            self.accumulate_group_by_columnar_part(
+                keys, functions, &part_columns[*part_idx], &[*row_idx], &mut groups,
+            );
+        }
+        self.finish_group_by_columnar(keys, functions, limit, groups)
     }
 
     fn execute_group_by(
