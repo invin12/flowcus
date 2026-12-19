@@ -3264,7 +3264,7 @@ impl QueryExecutor {
         rows: &[HashMap<String, serde_json::Value>],
         limit: Option<u64>,
     ) -> (Vec<String>, Vec<Vec<serde_json::Value>>) {
-        let mut groups: HashMap<Vec<GroupByValue>, Vec<AggAccumulator>> =
+        let mut groups: HashMap<String, (Vec<serde_json::Value>, Vec<AggAccumulator>)> =
             HashMap::new();
 
         for row in rows {
