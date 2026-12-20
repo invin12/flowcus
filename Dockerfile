@@ -58,12 +58,16 @@ RUN touch crates/*/src/*.rs crates/flowcus-app/src/main.rs && \
 # Stage 3: Minimal runtime
 FROM debian:bookworm-slim
 
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && \
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates curl libjemalloc2 && \
     rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /build/target/release/flowcus /usr/local/bin/flowcus
 
 RUN mkdir -p /data/storage
+
+ENV LD_PRELOAD=libjemalloc.so.2 \
+    MALLOC_CONF=background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:1000
 
 EXPOSE 2137 4739/udp
 
