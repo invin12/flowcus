@@ -7,12 +7,15 @@
 //! Each data type has its own memory budget so marks can't evict blooms, etc.
 //! Thread-safe via per-partition `Mutex`.
 //!
+//! Cached values are shared via `Arc`, so a cache hit only bumps a reference
+//! count instead of cloning the whole marks/blooms/index vector.
+//!
 //! Budget split: 40% marks, 34% blooms, 10% rowid_marks, 10% rowid_blooms,
 //! 5% column index, 1% metadata.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::granule::{GranuleBloom, GranuleMark};
 use crate::part::{ColumnIndexEntry, PartMetadataHeader};
@@ -112,11 +115,11 @@ impl<V: Clone> LruPool<V> {
 /// Budget split: 40% marks, 34% blooms, 10% rowid_marks, 10% rowid_blooms,
 /// 5% column index, 1% metadata.
 pub struct StorageCache {
-    blooms: Mutex<LruPool<(u32, Vec<GranuleBloom>)>>,
-    marks: Mutex<LruPool<(u32, Vec<GranuleMark>)>>,
-    rowid_blooms: Mutex<LruPool<(u32, Vec<GranuleBloom>)>>,
-    rowid_marks: Mutex<LruPool<(u32, Vec<GranuleMark>)>>,
-    column_index: Mutex<LruPool<Vec<ColumnIndexEntry>>>,
+    blooms: Mutex<LruPool<(u32, Arc<Vec<GranuleBloom>>)>>,
+    marks: Mutex<LruPool<(u32, Arc<Vec<GranuleMark>>)>>,
+    rowid_blooms: Mutex<LruPool<(u32, Arc<Vec<GranuleBloom>>)>>,
+    rowid_marks: Mutex<LruPool<(u32, Arc<Vec<GranuleMark>>)>>,
+    column_index: Mutex<LruPool<Arc<Vec<ColumnIndexEntry>>>>,
     meta: Mutex<LruPool<PartMetadataHeader>>,
 }
 
@@ -133,55 +136,79 @@ impl StorageCache {
         }
     }
 
-    pub fn get_blooms(&self, path: &Path) -> std::io::Result<(u32, Vec<GranuleBloom>, bool)> {
+    /// Approximate memory footprint of a bloom set: bits + per-granule Vec header.
+    fn blooms_mem_size(blooms: &[GranuleBloom]) -> usize {
+        blooms
+            .iter()
+            .map(|b| b.bits.len() * 8 + std::mem::size_of::<Vec<u64>>())
+            .sum::<usize>()
+            + std::mem::size_of::<Vec<GranuleBloom>>()
+    }
+
+    /// Approximate memory footprint of a mark set: entries + Vec header.
+    fn marks_mem_size(marks: &[GranuleMark]) -> usize {
+        marks.len() * std::mem::size_of::<GranuleMark>() + std::mem::size_of::<Vec<GranuleMark>>()
+    }
+
+    pub fn get_blooms(&self, path: &Path) -> std::io::Result<(u32, Arc<Vec<GranuleBloom>>, bool)> {
         if let Some((bits, blooms)) = self.blooms.lock().unwrap().get(path) {
             return Ok((bits, blooms, true));
         }
         let (bits, blooms) = crate::granule::read_blooms(path)?;
-        let size = blooms.iter().map(|b| b.bits.len() * 8).sum::<usize>() + 64;
+        let size = Self::blooms_mem_size(&blooms);
+        let blooms = Arc::new(blooms);
         self.blooms
             .lock()
             .unwrap()
-            .insert(path.to_path_buf(), (bits, blooms.clone()), size);
+            .insert(path.to_path_buf(), (bits, Arc::clone(&blooms)), size);
         Ok((bits, blooms, false))
     }
 
-    pub fn get_marks(&self, path: &Path) -> std::io::Result<(u32, Vec<GranuleMark>, bool)> {
+    pub fn get_marks(&self, path: &Path) -> std::io::Result<(u32, Arc<Vec<GranuleMark>>, bool)> {
         if let Some((gs, marks)) = self.marks.lock().unwrap().get(path) {
             return Ok((gs, marks, true));
         }
         let (gs, marks) = crate::granule::read_marks(path)?;
-        let size = marks.len() * std::mem::size_of::<GranuleMark>() + 64;
+        let size = Self::marks_mem_size(&marks);
+        let marks = Arc::new(marks);
         self.marks
             .lock()
             .unwrap()
-            .insert(path.to_path_buf(), (gs, marks.clone()), size);
+            .insert(path.to_path_buf(), (gs, Arc::clone(&marks)), size);
         Ok((gs, marks, false))
     }
 
-    pub fn get_rowid_blooms(&self, path: &Path) -> std::io::Result<(u32, Vec<GranuleBloom>, bool)> {
+    pub fn get_rowid_blooms(
+        &self,
+        path: &Path,
+    ) -> std::io::Result<(u32, Arc<Vec<GranuleBloom>>, bool)> {
         if let Some((bits, blooms)) = self.rowid_blooms.lock().unwrap().get(path) {
             return Ok((bits, blooms, true));
         }
         let (bits, blooms) = crate::granule::read_blooms(path)?;
-        let size = blooms.iter().map(|b| b.bits.len() * 8).sum::<usize>() + 64;
+        let size = Self::blooms_mem_size(&blooms);
+        let blooms = Arc::new(blooms);
         self.rowid_blooms
             .lock()
             .unwrap()
-            .insert(path.to_path_buf(), (bits, blooms.clone()), size);
+            .insert(path.to_path_buf(), (bits, Arc::clone(&blooms)), size);
         Ok((bits, blooms, false))
     }
 
-    pub fn get_rowid_marks(&self, path: &Path) -> std::io::Result<(u32, Vec<GranuleMark>, bool)> {
+    pub fn get_rowid_marks(
+        &self,
+        path: &Path,
+    ) -> std::io::Result<(u32, Arc<Vec<GranuleMark>>, bool)> {
         if let Some((gs, marks)) = self.rowid_marks.lock().unwrap().get(path) {
             return Ok((gs, marks, true));
         }
         let (gs, marks) = crate::granule::read_marks(path)?;
-        let size = marks.len() * std::mem::size_of::<GranuleMark>() + 64;
+        let size = Self::marks_mem_size(&marks);
+        let marks = Arc::new(marks);
         self.rowid_marks
             .lock()
             .unwrap()
-            .insert(path.to_path_buf(), (gs, marks.clone()), size);
+            .insert(path.to_path_buf(), (gs, Arc::clone(&marks)), size);
         Ok((gs, marks, false))
     }
 
@@ -203,7 +230,7 @@ impl StorageCache {
         &self,
         path: &Path,
         col_name: &str,
-    ) -> std::io::Result<(u32, Vec<GranuleBloom>, bool)> {
+    ) -> std::io::Result<(u32, Arc<Vec<GranuleBloom>>, bool)> {
         if col_name == "flowcusRowId" {
             self.get_rowid_blooms(path)
         } else {
@@ -216,7 +243,7 @@ impl StorageCache {
         &self,
         path: &Path,
         col_name: &str,
-    ) -> std::io::Result<(u32, Vec<GranuleMark>, bool)> {
+    ) -> std::io::Result<(u32, Arc<Vec<GranuleMark>>, bool)> {
         if col_name == "flowcusRowId" {
             self.get_rowid_marks(path)
         } else {
@@ -224,16 +251,21 @@ impl StorageCache {
         }
     }
 
-    pub fn get_column_index(&self, path: &Path) -> std::io::Result<(Vec<ColumnIndexEntry>, bool)> {
+    pub fn get_column_index(
+        &self,
+        path: &Path,
+    ) -> std::io::Result<(Arc<Vec<ColumnIndexEntry>>, bool)> {
         if let Some(entries) = self.column_index.lock().unwrap().get(path) {
             return Ok((entries, true));
         }
         let entries = crate::part::read_column_index(path)?;
-        let size = entries.len() * std::mem::size_of::<ColumnIndexEntry>() + 64;
+        let size = entries.len() * std::mem::size_of::<ColumnIndexEntry>()
+            + std::mem::size_of::<Vec<ColumnIndexEntry>>();
+        let entries = Arc::new(entries);
         self.column_index
             .lock()
             .unwrap()
-            .insert(path.to_path_buf(), entries.clone(), size);
+            .insert(path.to_path_buf(), Arc::clone(&entries), size);
         Ok((entries, false))
     }
 

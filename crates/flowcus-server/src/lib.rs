@@ -61,6 +61,20 @@ pub async fn serve(config: &ServerConfig, state: AppState) -> flowcus_core::Resu
         config.port,
     );
     let mut shutdown_rx = state.shutdown_rx();
+
+    // Periodically drop expired query cache entries so stale results do not
+    // stay in memory when the cache is idle.
+    {
+        let cache_state = state.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+            loop {
+                tick.tick().await;
+                cache_state.query_cache().purge_expired();
+            }
+        });
+    }
+
     let router = build_router(state);
 
     let listener = TcpListener::bind(addr)

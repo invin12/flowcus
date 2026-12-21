@@ -1519,7 +1519,8 @@ fn test_inprogress_cleanup_on_recovery() {
 
     // Run recovery — should remove the .inprogress dir
     let table_base = dir.join("flows");
-    flowcus_storage::merge::recover_interrupted_merges(&table_base);
+    let part_locks = flowcus_storage::part_locks::PartLocks::new();
+    flowcus_storage::merge::recover_interrupted_merges(&table_base, &part_locks);
 
     // .inprogress should be gone
     assert!(

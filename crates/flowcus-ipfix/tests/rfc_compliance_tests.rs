@@ -352,9 +352,9 @@ fn test_rfc7011_3_4_nonsequential_template_ids() {
         decode_message(&mut msg, &raw, &mut session);
     }
 
-    assert!(session.get_template(ex, domain, 300).is_some());
-    assert!(session.get_template(ex, domain, 256).is_some());
-    assert!(session.get_template(ex, domain, 500).is_some());
+    assert!(session.get_template(ex, domain, 300, 10).is_some());
+    assert!(session.get_template(ex, domain, 256, 10).is_some());
+    assert!(session.get_template(ex, domain, 500, 10).is_some());
     assert_eq!(session.template_count(), 3);
 }
 
@@ -426,7 +426,7 @@ fn test_rfc7011_8_template_persists() {
     decode_message(&mut msg1, &raw1, &mut session);
 
     // Template should still be available
-    assert!(session.get_template(ex, domain, 256).is_some());
+    assert!(session.get_template(ex, domain, 256, 10).is_some());
 
     // Message 2: no template, just data — template should still be there
     let data_set = build_data_set(256, &[&[10, 0, 0, 1, 172, 16, 0, 1]]);
@@ -435,7 +435,7 @@ fn test_rfc7011_8_template_persists() {
     decode_message(&mut msg2, &raw2, &mut session);
 
     // Template still present
-    assert!(session.get_template(ex, domain, 256).is_some());
+    assert!(session.get_template(ex, domain, 256, 10).is_some());
 }
 
 #[test]
@@ -459,7 +459,7 @@ fn test_rfc7011_8_1_withdrawal_removes_template() {
     let mut msg2 = protocol::parse_message(&raw2, ex).unwrap();
     decode_message(&mut msg2, &raw2, &mut session);
     assert_eq!(session.template_count(), 0);
-    assert!(session.get_template(ex, domain, 256).is_none());
+    assert!(session.get_template(ex, domain, 256, 10).is_none());
 }
 
 #[test]
@@ -490,8 +490,8 @@ fn test_rfc7011_8_1_template_scoped_to_domain() {
     let mut msg = protocol::parse_message(&raw, ex).unwrap();
     decode_message(&mut msg, &raw, &mut session);
 
-    assert!(session.get_template(ex, 1, 256).is_some());
-    assert!(session.get_template(ex, 2, 256).is_none()); // different domain
+    assert!(session.get_template(ex, 1, 256, 10).is_some());
+    assert!(session.get_template(ex, 2, 256, 10).is_none()); // different domain
 }
 
 #[test]
@@ -509,8 +509,8 @@ fn test_rfc7011_8_1_template_scoped_to_exporter() {
     let mut msg1 = protocol::parse_message(&raw1, ex1).unwrap();
     decode_message(&mut msg1, &raw1, &mut session);
 
-    assert!(session.get_template(ex1, 1, 256).is_some());
-    assert!(session.get_template(ex2, 1, 256).is_none()); // different exporter
+    assert!(session.get_template(ex1, 1, 256, 10).is_some());
+    assert!(session.get_template(ex2, 1, 256, 10).is_none()); // different exporter
 }
 
 #[test]

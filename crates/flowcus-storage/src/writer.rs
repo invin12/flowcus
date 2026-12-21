@@ -128,17 +128,6 @@ impl SchemaBuffer {
     fn elapsed_secs(&self) -> u64 {
         self.created_at.elapsed().as_secs()
     }
-
-    fn clear(&mut self) {
-        for col in &mut self.columns {
-            col.clear();
-        }
-        self.row_count = 0;
-        self.first_export_time = u64::MAX;
-        self.last_export_time = 0;
-        self.partition_hour = 0;
-        self.created_at = Instant::now();
-    }
 }
 
 /// Storage writer that ingests IPFIX messages and flushes parts to disk.
@@ -326,11 +315,12 @@ impl StorageWriter {
 
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let base_dir = self.table.base_dir().to_path_buf();
+        let rows = buf.row_count;
+        let bytes = buf.mem_size();
+        let outcome = flush_schema_buffer(buf, &base_dir, seq, self.config.compression_level);
 
-        match flush_schema_buffer(buf, &base_dir, seq, self.config.compression_level) {
+        match outcome {
             Ok(path) => {
-                let rows = buf.row_count;
-                let bytes = buf.mem_size();
                 info!(part = %path.display(), rows, bytes, "Part flushed to disk");
 
                 // Mark this hour as needing merge attention
@@ -338,9 +328,10 @@ impl StorageWriter {
                     pending.mark_dirty(hour_dir.to_path_buf());
                 }
 
-                if let Some(buf) = self.buffers.get_mut(key) {
-                    buf.clear();
-                }
+                // Drop the buffer so its column memory is released. A fresh
+                // buffer is allocated only if more rows for this schema/hour
+                // arrive later.
+                self.buffers.remove(key);
                 bytes as u64
             }
             Err(e) => {

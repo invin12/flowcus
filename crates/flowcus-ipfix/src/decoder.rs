@@ -436,7 +436,9 @@ mod tests {
 
         // Option template should be registered
         assert_eq!(session.template_count(), 1);
-        let tmpl = session.get_template(addr, 42, 257).unwrap();
+        let tmpl = session
+            .get_template(addr, 42, 257, protocol::IPFIX_VERSION)
+            .unwrap();
         assert_eq!(tmpl.scope_field_count, 1);
 
         // Data set records should be empty (option data is NOT forwarded to storage)

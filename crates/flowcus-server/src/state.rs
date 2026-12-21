@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use flowcus_core::AppConfig;
 use flowcus_core::observability::Metrics;
@@ -188,13 +188,56 @@ pub struct CachedResult {
 }
 
 impl CachedResult {
-    /// Rough byte estimate for cache budgeting.
+    /// Deep size of a JSON value: header plus any heap buffers it owns.
+    fn value_size(v: &serde_json::Value) -> usize {
+        let overhead = std::mem::size_of::<serde_json::Value>();
+        match v {
+            serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Number(_) => overhead,
+            serde_json::Value::String(s) => overhead + s.len(),
+            serde_json::Value::Array(items) => {
+                overhead
+                    + items
+                        .iter()
+                        .map(Self::value_size)
+                        .sum::<usize>()
+            }
+            serde_json::Value::Object(map) => {
+                overhead
+                    + map
+                        .iter()
+                        .map(|(k, v)| k.len() + Self::value_size(v))
+                        .sum::<usize>()
+            }
+        }
+    }
+
+    /// Real byte estimate for cache budgeting, including Vec headers and
+    /// heap buffers of JSON strings and nested values.
     fn estimate_size(&self) -> usize {
-        let col_bytes: usize = self.columns.iter().map(String::len).sum();
-        let row_bytes: usize = self.rows.iter().map(|r| r.len() * 24).sum(); // ~24 bytes per JSON cell
-        let explain_bytes = self.explain.len() * 64;
-        let schema_bytes: usize = self.schema_columns.iter().map(String::len).sum();
-        col_bytes + row_bytes + explain_bytes + schema_bytes + 128 // overhead
+        let string_size = |s: &String| s.len() + std::mem::size_of::<String>();
+        let col_bytes: usize = self.columns.iter().map(string_size).sum();
+        let row_bytes: usize = self
+            .rows
+            .iter()
+            .map(|r| {
+                std::mem::size_of::<Vec<serde_json::Value>>()
+                    + r.iter().map(Self::value_size).sum::<usize>()
+            })
+            .sum();
+        let explain_bytes: usize = self.explain.iter().map(Self::value_size).sum();
+        let schema_bytes: usize = self.schema_columns.iter().map(string_size).sum();
+        let cursor_bytes = self
+            .next_cursor
+            .as_ref()
+            .map_or(0, |c| c.len() + std::mem::size_of::<String>());
+        col_bytes
+            + row_bytes
+            + explain_bytes
+            + schema_bytes
+            + cursor_bytes
+            + std::mem::size_of::<Self>()
     }
 }
 
@@ -211,6 +254,9 @@ pub struct CachedQueryStats {
 
 /// Max byte budget for the query cache (128 MB).
 const QUERY_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
+
+/// Cached results older than this are stale and removed.
+const QUERY_CACHE_TTL: Duration = Duration::from_secs(2);
 
 impl QueryCache {
     /// Create a new cache with the given maximum entry count.
@@ -242,7 +288,7 @@ impl QueryCache {
     }
 
     /// Look up a cached result. Returns `None` if not found, if new
-    /// data has been flushed/merged, or if the entry is older than 2 seconds.
+    /// data has been flushed/merged, or if the entry is older than the TTL.
     #[allow(clippy::significant_drop_tightening)]
     pub fn get(&self, key: u64, current_flush_count: u64) -> Option<CachedResult> {
         let mut inner = self
@@ -251,8 +297,8 @@ impl QueryCache {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         let (entry, _size) = inner.map.get(&key)?;
-        let stale =
-            entry.flush_count != current_flush_count || entry.created_at.elapsed().as_secs() >= 2;
+        let stale = entry.flush_count != current_flush_count
+            || entry.created_at.elapsed() >= QUERY_CACHE_TTL;
 
         if stale {
             if let Some((_evicted, evicted_size)) = inner.map.remove(&key) {
@@ -271,10 +317,14 @@ impl QueryCache {
     /// Store a query result in the cache.
     pub fn put(&self, key: u64, result: CachedResult) {
         let entry_size = result.estimate_size();
+        let flush_count = result.flush_count;
         let mut inner = self
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        // Drop entries that are already stale before making room.
+        inner.purge_stale(Some(flush_count));
 
         // Evict oldest until within both entry count and byte budget
         while (!inner.order.is_empty())
@@ -295,5 +345,47 @@ impl QueryCache {
         inner.order.push(key);
         inner.current_bytes += entry_size;
         inner.map.insert(key, (result, entry_size));
+    }
+
+    /// Remove expired entries regardless of the current flush counter.
+    /// Safe to call from a background task when the cache is idle.
+    pub fn purge_expired(&self) {
+        let mut inner = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.purge_stale(None);
+    }
+
+    /// Current bytes held by the cache (for tests and diagnostics).
+    pub fn current_bytes(&self) -> usize {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .current_bytes
+    }
+}
+
+impl CacheInner {
+    /// Remove entries that are expired or, when `current_flush_count` is
+    /// given, belong to an older flush/merge generation.
+    fn purge_stale(&mut self, current_flush_count: Option<u64>) {
+        let mut freed = 0usize;
+        self.map.retain(|_key, (entry, size)| {
+            let expired = entry.created_at.elapsed() >= QUERY_CACHE_TTL;
+            let outdated = current_flush_count
+                .is_some_and(|fc| entry.flush_count != fc);
+            if expired || outdated {
+                freed += *size;
+                false
+            } else {
+                true
+            }
+        });
+        if freed > 0 {
+            self.current_bytes = self.current_bytes.saturating_sub(freed);
+            let map = &self.map;
+            self.order.retain(|k| map.contains_key(k));
+        }
     }
 }

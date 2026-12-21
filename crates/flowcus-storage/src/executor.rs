@@ -4775,10 +4775,10 @@ impl QueryExecutor {
             match self.cache.get_column_index(&index_path).map(|(e, _)| e) {
                 Ok(idx) => idx,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(e),
-                Err(_) => Vec::new(),
+                Err(_) => Arc::new(Vec::new()),
             }
         } else {
-            Vec::new()
+            Arc::new(Vec::new())
         };
 
         // Check column index min/max against filter predicates
